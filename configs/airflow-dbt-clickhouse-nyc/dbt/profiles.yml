@@ -1,0 +1,17 @@
+nyc_dbt:
+  target: dev
+  outputs:
+    dev:
+      type: clickhouse
+      host: ch-router
+      port: 18123
+      user: clickhouse_user
+      password: clickhouse_pass
+      database: nyc
+      schema: nyc
+      secure: false
+      verify: false
+      threads: 4
+      connect_timeout: 30
+      send_receive_timeout: 300
+      cluster: ch_cluster_2x2

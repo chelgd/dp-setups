@@ -1,0 +1,2 @@
+<!-- s2r1 -->
+<clickhouse><macros><cluster>ch_cluster_2x2</cluster><shard>2</shard><replica>s2r1</replica></macros></clickhouse>

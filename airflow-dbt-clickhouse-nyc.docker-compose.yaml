@@ -1,0 +1,511 @@
+x-airflow-base: &airflow-base
+  image: chelgd/airflow:0.1
+  networks: [cluster]
+  user: "${AIRFLOW_UID:-50000}:0"
+
+x-ch-image: &ch-image clickhouse/clickhouse-server:24.8
+x-keeper-image: &keeper-image clickhouse/clickhouse-keeper:24.8
+
+volumes:
+  keeper1_data: {}
+  keeper2_data: {}
+  keeper3_data: {}
+  ch_s1r1_data: {}
+  ch_s1r2_data: {}
+  ch_s2r1_data: {}
+  ch_s2r2_data: {}
+  ch_s1r1_logs: {}
+  ch_s1r2_logs: {}
+  ch_s2r1_logs: {}
+  ch_s2r2_logs: {}
+  keeper1_logs: {}
+  keeper2_logs: {}
+  keeper3_logs: {}
+
+services:
+  python-base:
+    profiles: ["dbt", "airflow"]
+    build:
+      context: .
+      dockerfile: images/python.Dockerfile
+    image: chelgd/python:0.1
+    container_name: python_base-non-active
+
+  # ── Airflow cluster ──
+  airflow-init:
+    profiles: ["airflow"]
+    <<: *airflow-base 
+    build:
+      context: .
+      dockerfile: images/airflow.Dockerfile
+    container_name: airflow-base-non-active
+    command: ["/airflow-init.sh"]
+    environment:
+      AIRFLOW__LOGGING__WORKER_LOG_SERVER_HOST: airflow-worker
+      AIRFLOW__LOGGING__WORKER_LOG_SERVER_PORT: 8793
+      AIRFLOW__API__BASE_URL: "http://airflow-api:8080"
+      AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+      AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+      AIRFLOW__CORE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow_db_user:airflow_db_pass@postgres-airflow-metastore/airflow_db
+      AIRFLOW__SESSION__SESSION_SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow_db_user:airflow_db_pass@postgres-airflow-metastore/airflow_db
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow_db_user:airflow_db_pass@postgres-airflow-metastore/airflow_db
+      AIRFLOW__CORE__FERNET_KEY: VjJDvZz3Kf1l9Eu8qQzvWb2R0dXZeK1hG2wTnNqZ0Jk  
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+      AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow-dbt-clickhouse-nyc/dags
+      # ───────────────────────────────── API server settings ─────────────────────────────
+      AIRFLOW__API__SECRET_KEY: 'airflow_secret_key'
+      AIRFLOW__API_AUTH__JWT_SECRET: 'airflow_jwt_secret_key'
+      AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session'
+      # ───────────────────────────────── Scheduler settings ─────────────────────────────
+      AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: 'true'
+      # ───────────────────────────────── Celery settings ────────────────────────────────
+      AIRFLOW__CELERY__BROKER_URL: redis://:12345678@redis-airflow:6379/0
+      AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql+psycopg2://airflow_db_user:airflow_db_pass@postgres-airflow-metastore/airflow_db
+      PIP_ADDITIONAL_REQUIREMENTS: apache-airflow-providers-fab
+    volumes:
+      - ./logs/airflow-dbt-clickhouse-nyc/airflow-init:/var/log/container
+      - ./startup_scripts/airflow-dbt-clickhouse-nyc/airflow-init.sh:/airflow-init.sh
+    depends_on:
+      python-base:
+        condition: service_completed_successfully
+      postgres-airflow-metastore:
+        condition: service_healthy
+
+  postgres-airflow-metastore:
+    profiles: ["airflow"]
+    container_name: postgres-airflow-metastore
+    image: postgres:13
+    ports:
+      - 53720:5432
+    environment:
+      POSTGRES_USER: airflow_db_user
+      POSTGRES_PASSWORD: airflow_db_pass
+      POSTGRES_DB: airflow_db
+    volumes:
+      - ./data/airflow-dbt-clickhouse-nyc/postgres_airflow_metastore_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow_db"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+    networks:
+      - cluster
+
+  airflow-api:
+    profiles: ["airflow"]
+    <<: *airflow-base 
+    command: ["/start-airflow-api.sh"]
+    container_name: airflow-api
+    ports:
+      - "8080:8080"
+    environment:
+      AIRFLOW__LOGGING__WORKER_LOG_SERVER_HOST: airflow-worker
+      AIRFLOW__LOGGING__WORKER_LOG_SERVER_PORT: 8793
+      AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+      AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+      AIRFLOW__CORE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow_db_user:airflow_db_pass@postgres-airflow-metastore/airflow_db
+      AIRFLOW__SESSION__SESSION_SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow_db_user:airflow_db_pass@postgres-airflow-metastore/airflow_db
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow_db_user:airflow_db_pass@postgres-airflow-metastore/airflow_db
+      AIRFLOW__CORE__FERNET_KEY: VjJDvZz3Kf1l9Eu8qQzvWb2R0dXZeK1hG2wTnNqZ0Jk  
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+      AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow-dbt-clickhouse-nyc/dags
+      # ───────────────────────────────── API server settings ─────────────────────────────
+      AIRFLOW__API__SECRET_KEY: 'airflow_secret_key'
+      AIRFLOW__API_AUTH__JWT_SECRET: 'airflow_jwt_secret_key'
+      AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session'
+      # ───────────────────────────────── Scheduler settings ─────────────────────────────
+      AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: 'true'
+      # ───────────────────────────────── Celery settings ────────────────────────────────
+      AIRFLOW__CELERY__BROKER_URL: redis://:12345678@redis-airflow:6379/0
+      AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql+psycopg2://airflow_db_user:airflow_db_pass@postgres-airflow-metastore/airflow_db
+      PIP_ADDITIONAL_REQUIREMENTS: apache-airflow-providers-fab
+      PROJECT_HOME: '/opt/airflow-dbt-clickhouse-nyc'
+    volumes:
+      - ./src/airflow-dbt-clickhouse-nyc:/opt/airflow-dbt-clickhouse-nyc
+      - ./logs/airflow-dbt-clickhouse-nyc/airflow-api/airflow:/opt/airflow/logs
+      - ./logs/airflow-dbt-clickhouse-nyc/airflow-api/container:/var/log/container
+      - ./startup_scripts/airflow-dbt-clickhouse-nyc/start-airflow-api.sh:/start-airflow-api.sh
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      postgres-airflow-metastore:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  airflow-scheduler:
+    profiles: ["airflow"]
+    <<: *airflow-base
+    container_name: airflow-scheduler
+    networks:
+      - cluster
+    command: ["/start-airflow-scheduler.sh"]
+    environment:
+      AIRFLOW__LOGGING__WORKER_LOG_SERVER_HOST: airflow-worker
+      AIRFLOW__LOGGING__WORKER_LOG_SERVER_PORT: 8793
+      AIRFLOW__API__BASE_URL: "http://airflow-api:8080"
+      AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+      AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+      AIRFLOW__CORE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow_db_user:airflow_db_pass@postgres-airflow-metastore/airflow_db
+      AIRFLOW__SESSION__SESSION_SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow_db_user:airflow_db_pass@postgres-airflow-metastore/airflow_db
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow_db_user:airflow_db_pass@postgres-airflow-metastore/airflow_db
+      AIRFLOW__CORE__FERNET_KEY: VjJDvZz3Kf1l9Eu8qQzvWb2R0dXZeK1hG2wTnNqZ0Jk  
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+      AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow-dbt-clickhouse-nyc/dags
+      # ───────────────────────────────── API server settings ─────────────────────────────
+      AIRFLOW__API__SECRET_KEY: 'airflow_secret_key'
+      AIRFLOW__API_AUTH__JWT_SECRET: 'airflow_jwt_secret_key'
+      AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session'
+      # ───────────────────────────────── Scheduler settings ─────────────────────────────
+      AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: 'true'
+      # ───────────────────────────────── Celery settings ────────────────────────────────
+      AIRFLOW__CELERY__BROKER_URL: redis://:12345678@redis-airflow:6379/0
+      AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql+psycopg2://airflow_db_user:airflow_db_pass@postgres-airflow-metastore/airflow_db
+      PIP_ADDITIONAL_REQUIREMENTS: apache-airflow-providers-fab
+      PROJECT_HOME: '/opt/airflow-dbt-clickhouse-nyc'
+    volumes:
+      - ./src/airflow-dbt-clickhouse-nyc:/opt/airflow-dbt-clickhouse-nyc
+      - ./logs/airflow-dbt-clickhouse-nyc/airflow-scheduler/airflow:/opt/airflow/logs
+      - ./logs/airflow-dbt-clickhouse-nyc/airflow-scheduler/container:/var/log/container
+      - ./startup_scripts/airflow-dbt-clickhouse-nyc/start-airflow-scheduler.sh:/start-airflow-scheduler.sh
+    restart: always
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      postgres-airflow-metastore:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  airflow-dag-processor:
+    profiles: ["airflow"]
+    <<: *airflow-base
+    container_name: airflow-dag-processor
+    networks:
+      - cluster
+    command: ["/start-airflow-dag-processor.sh"]
+    environment:
+      #AIRFLOW__LOGGING__WORKER_LOG_SERVER_HOST: airflow-worker
+      AIRFLOW__LOGGING__WORKER_LOG_SERVER_PORT: 8793
+      AIRFLOW__API__BASE_URL: "http://airflow-api:8080"
+      AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+      AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+      AIRFLOW__CORE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow_db_user:airflow_db_pass@postgres-airflow-metastore/airflow_db
+      AIRFLOW__SESSION__SESSION_SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow_db_user:airflow_db_pass@postgres-airflow-metastore/airflow_db
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow_db_user:airflow_db_pass@postgres-airflow-metastore/airflow_db
+      AIRFLOW__CORE__FERNET_KEY: VjJDvZz3Kf1l9Eu8qQzvWb2R0dXZeK1hG2wTnNqZ0Jk  
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+      AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow-dbt-clickhouse-nyc/dags
+      # ───────────────────────────────── API server settings ─────────────────────────────
+      AIRFLOW__API__SECRET_KEY: 'airflow_secret_key'
+      AIRFLOW__API_AUTH__JWT_SECRET: 'airflow_jwt_secret_key'
+      AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session'
+      # ───────────────────────────────── Scheduler settings ─────────────────────────────
+      AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: 'true'
+      # ───────────────────────────────── Celery settings ────────────────────────────────
+      AIRFLOW__CELERY__BROKER_URL: redis://:12345678@redis-airflow:6379/0
+      AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql+psycopg2://airflow_db_user:airflow_db_pass@postgres-airflow-metastore/airflow_db
+      PIP_ADDITIONAL_REQUIREMENTS: apache-airflow-providers-fab
+      #CLICKHOUSE_USER:     clickhouse_user
+      #CLICKHOUSE_PASSWORD: clickhouse_pass
+      #CLICKHOUSE_DB:       nyc
+      #CLICKHOUSE_HOST:     clickhouse
+      PROJECT_HOME: '/opt/airflow-dbt-clickhouse-nyc'
+    volumes:
+      - ./src/airflow-dbt-clickhouse-nyc:/opt/airflow-dbt-clickhouse-nyc
+      - ./logs/airflow-dbt-clickhouse-nyc/airflow-scheduler/airflow:/opt/airflow/logs
+      - ./logs/airflow-dbt-clickhouse-nyc/airflow-scheduler/container:/var/log/container
+      - ./startup_scripts/airflow-dbt-clickhouse-nyc/start-airflow-dag-processor.sh:/start-airflow-dag-processor.sh
+    restart: always
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      postgres-airflow-metastore:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  airflow-worker:
+    profiles: ["airflow"]
+    <<: *airflow-base
+    #container_name: airflow-worker
+    networks:
+      - cluster
+    command: ["/start-airflow-worker.sh"]
+    environment:
+      AIRFLOW__API__BASE_URL: "http://airflow-api:8080"
+      AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+      AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+      AIRFLOW__CORE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow_db_user:airflow_db_pass@postgres-airflow-metastore/airflow_db
+      AIRFLOW__SESSION__SESSION_SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow_db_user:airflow_db_pass@postgres-airflow-metastore/airflow_db
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow_db_user:airflow_db_pass@postgres-airflow-metastore/airflow_db
+      AIRFLOW__CORE__FERNET_KEY: VjJDvZz3Kf1l9Eu8qQzvWb2R0dXZeK1hG2wTnNqZ0Jk  
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+      AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/airflow-dbt-clickhouse-nyc/dags
+      # ───────────────────────────────── API server settings ─────────────────────────────
+      AIRFLOW__API__SECRET_KEY: 'airflow_secret_key'
+      AIRFLOW__API_AUTH__JWT_SECRET: 'airflow_jwt_secret_key'
+      AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session'
+      # ───────────────────────────────── Scheduler settings ─────────────────────────────
+      AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: 'true'
+      # ───────────────────────────────── Celery settings ────────────────────────────────
+      AIRFLOW__CELERY__BROKER_URL: redis://:12345678@redis-airflow:6379/0
+      AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql+psycopg2://airflow_db_user:airflow_db_pass@postgres-airflow-metastore/airflow_db
+      PIP_ADDITIONAL_REQUIREMENTS: apache-airflow-providers-fab
+      CLICKHOUSE_HOST: ch-router
+      CLICKHOUSE_PORT: 19000
+      CLICKHOUSE_USER: clickhouse_user
+      CLICKHOUSE_PASSWORD: clickhouse_pass
+      CLICKHOUSE_DB: nyc
+      PROJECT_HOME: '/opt/airflow-dbt-clickhouse-nyc'
+    volumes:
+      - ./src/airflow-dbt-clickhouse-nyc:/opt/airflow-dbt-clickhouse-nyc
+      - ./logs/airflow-dbt-clickhouse-nyc/airflow-worker/airflow:/opt/airflow/logs
+      - ./logs/airflow-dbt-clickhouse-nyc/airflow-worker/container:/var/log/container
+      - ./startup_scripts/airflow-dbt-clickhouse-nyc/start-airflow-worker.sh:/start-airflow-worker.sh
+      - ./data/airflow-dbt-clickhouse-nyc/airflow-worker_data:/data
+    depends_on:
+      airflow-init:
+          condition: service_completed_successfully
+      redis:
+        condition: service_started
+      postgres-airflow-metastore:
+        condition: service_healthy
+
+  redis:
+    profiles: ["airflow"]
+    image: redis:7
+    container_name: redis-airflow
+    command: redis-server /usr/local/etc/redis/redis.conf
+    networks:
+      - cluster
+    volumes:
+      - ./configs/airflow-dbt-clickhouse-nyc/redis:/usr/local/etc/redis
+      - ./data/airflow-dbt-clickhouse-nyc/redis_data:/data
+    restart: always
+
+  # ── DBT ──
+  dbt:
+    profiles: ["dbt"]
+    build:
+      context: .
+      dockerfile: images/dbt.Dockerfile
+    image: chelgd/dbt:0.1
+    networks:
+      - cluster
+    command: ["/start-dbt-executor.sh"]
+    environment:
+      DBT_PROFILES_DIR: /etc/airflow-dbt-clickhouse-nyc/dbt
+      CLICKHOUSE_HOST: ch-router
+      CLICKHOUSE_PORT: 19000
+      CLICKHOUSE_USER: clickhouse_user
+      CLICKHOUSE_PASSWORD: clickhouse_pass
+      CLICKHOUSE_DB: nyc
+    volumes:
+      - ./configs/airflow-dbt-clickhouse-nyc/dbt:/etc/airflow-dbt-clickhouse-nyc/dbt:ro
+      - ./src/airflow-dbt-clickhouse-nyc:/opt/airflow-dbt-clickhouse-nyc
+      - ./logs/airflow-dbt-clickhouse-nyc/dbt/container:/var/log/container
+      - ./startup_scripts/airflow-dbt-clickhouse-nyc/start-dbt-executor.sh:/start-dbt-executor.sh
+    restart: always
+    depends_on:
+      python-base:
+        condition: service_completed_successfully
+
+  # ── ClickHouse keepers ──
+  keeper-1:
+    profiles: ["clickhouse"]
+    image: *keeper-image
+    container_name: keeper-1
+    networks: 
+      - cluster
+    ports: ["9181:9181"]   # optional, for inspection
+    volumes:
+      - keeper1_data:/var/lib/clickhouse
+      - ./configs/airflow-dbt-clickhouse-nyc/clickhouse/keeper/keeper-1.xml:/etc/clickhouse-keeper/keeper_config.xml:ro
+      - ./logs/airflow-dbt-clickhouse-nyc/clickhouse/keeper-1:/var/log/clickhouse-keeper
+    healthcheck:
+      test: ["CMD", "bash", "-lc", "echo ruok | nc -w 1 127.0.0.1 9181 | grep imok"]
+      interval: 5s
+      timeout: 2s
+      retries: 30
+
+  keeper-2:
+    profiles: ["clickhouse"]
+    image: *keeper-image
+    container_name: keeper-2
+    networks: 
+      - cluster
+    volumes:
+      - keeper2_data:/var/lib/clickhouse
+      - ./configs/airflow-dbt-clickhouse-nyc/clickhouse/keeper/keeper-2.xml:/etc/clickhouse-keeper/keeper_config.xml:ro
+      - ./logs/airflow-dbt-clickhouse-nyc/clickhouse/keeper-2:/var/log/clickhouse-keeper
+    healthcheck:
+      test: ["CMD", "bash", "-lc", "echo ruok | nc -w 1 127.0.0.1 9181 | grep imok"]
+      interval: 5s
+      timeout: 2s
+      retries: 30
+
+  keeper-3:
+    profiles: ["clickhouse"]
+    image: *keeper-image
+    container_name: keeper-3
+    networks: 
+      - cluster
+    volumes:
+      - keeper3_data:/var/lib/clickhouse
+      - ./configs/airflow-dbt-clickhouse-nyc/clickhouse/keeper/keeper-3.xml:/etc/clickhouse-keeper/keeper_config.xml:ro
+      - ./logs/airflow-dbt-clickhouse-nyc/clickhouse/keeper-3:/var/log/clickhouse-keeper
+    healthcheck:
+      test: ["CMD", "bash", "-lc", "echo ruok | nc -w 1 127.0.0.1 9181 | grep imok"]
+      interval: 5s
+      timeout: 2s
+      retries: 30
+
+  # ── Shard 1 ──
+  ch-s1r1:
+    profiles: ["clickhouse"]
+    image: *ch-image
+    container_name: ch-s1r1
+    networks: 
+      - cluster
+    ports: ["8123:8123", "9000:9000"]   # expose one for convenience
+    ulimits: { nproc: 65535, nofile: 262144 }
+    environment:
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - ch_s1r1_data:/var/lib/clickhouse
+      - ./configs/airflow-dbt-clickhouse-nyc/clickhouse/nodes/s1r1:/etc/clickhouse-server/config.d:ro
+      - ./configs/airflow-dbt-clickhouse-nyc/clickhouse/users:/etc/clickhouse-server/users.d
+      - ./logs/airflow-dbt-clickhouse-nyc/clickhouse/ch-s1r1:/var/log/clickhouse-server
+    depends_on:
+      keeper-1:
+        condition: service_healthy
+      keeper-2:
+        condition: service_healthy
+      keeper-3:
+        condition: service_healthy
+    restart: on-failure:3
+
+  ch-s1r2:
+    profiles: ["clickhouse"]
+    image: *ch-image
+    container_name: ch-s1r2
+    networks: 
+      - cluster
+    ulimits: { nproc: 65535, nofile: 262144 }
+    environment:
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - ch_s1r2_data:/var/lib/clickhouse
+      - ./configs/airflow-dbt-clickhouse-nyc/clickhouse/nodes/s1r2:/etc/clickhouse-server/config.d:ro
+      - ./configs/airflow-dbt-clickhouse-nyc/clickhouse/users:/etc/clickhouse-server/users.d
+      - ./logs/airflow-dbt-clickhouse-nyc/clickhouse/ch-s1r2:/var/log/clickhouse-server
+    depends_on:
+      keeper-1:
+        condition: service_healthy
+      keeper-2:
+        condition: service_healthy
+      keeper-3:
+        condition: service_healthy
+    restart: on-failure:3
+
+  # ── Shard 2 ──
+  ch-s2r1:
+    profiles: ["clickhouse"]
+    image: *ch-image
+    container_name: ch-s2r1
+    networks: 
+      - cluster
+    ulimits: { nproc: 65535, nofile: 262144 }
+    environment:
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - ch_s2r1_data:/var/lib/clickhouse
+      - ./configs/airflow-dbt-clickhouse-nyc/clickhouse/nodes/s2r1:/etc/clickhouse-server/config.d:ro
+      - ./configs/airflow-dbt-clickhouse-nyc/clickhouse/users:/etc/clickhouse-server/users.d
+      - ./logs/airflow-dbt-clickhouse-nyc/clickhouse/ch-s2r1:/var/log/clickhouse-server
+    depends_on:
+      keeper-1:
+        condition: service_healthy
+      keeper-2:
+        condition: service_healthy
+      keeper-3:
+        condition: service_healthy
+    restart: on-failure:3
+
+  ch-s2r2:
+    profiles: ["clickhouse"]
+    image: *ch-image
+    container_name: ch-s2r2
+    networks: 
+      - cluster
+    ulimits: { nproc: 65535, nofile: 262144 }
+    environment:
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - ch_s2r2_data:/var/lib/clickhouse
+      - ./configs/airflow-dbt-clickhouse-nyc/clickhouse/nodes/s2r2:/etc/clickhouse-server/config.d:ro
+      - ./configs/airflow-dbt-clickhouse-nyc/clickhouse/users:/etc/clickhouse-server/users.d
+      - ./logs/airflow-dbt-clickhouse-nyc/clickhouse/ch-s2r2:/var/log/clickhouse-server
+    depends_on:
+      keeper-1:
+        condition: service_healthy
+      keeper-2:
+        condition: service_healthy
+      keeper-3:
+        condition: service_healthy
+    restart: on-failure:3
+
+  # ── single ClickHouse endpoint for apps (Airflow/DBT) ──
+  ch-router:
+    profiles: ["clickhouse"]
+    image: haproxy:2.9
+    container_name: ch-router
+    networks: 
+      - cluster
+    ports:
+      - "19000:19000"    # ClickHouse TCP
+      - "18123:18123"    # ClickHouse HTTP
+      - "19379:19379"    # HAProxy stats (optional)
+    volumes:
+      - ./configs/airflow-dbt-clickhouse-nyc/clickhouse/ch-router/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    depends_on:
+      - ch-s1r1
+      - ch-s1r2
+      - ch-s2r1
+      - ch-s2r2
+    restart: on-failure:3
+
+  # ── Initialize ClickHouse DB for project ──
+  ch-init:
+    image: clickhouse/clickhouse-server:24.8
+    container_name: ch-init
+    networks: [cluster]
+    depends_on:
+      ch-s1r1: { condition: service_started }
+      ch-s1r2: { condition: service_started }
+      ch-s2r1: { condition: service_started }
+      ch-s2r2: { condition: service_started }
+    volumes:
+      - ./src/airflow-dbt-clickhouse-nyc/init_db:/opt/airflow-dbt-clickhouse-nyc/init_db:ro
+    entrypoint: ["/bin/bash", "-lc"]
+    command: >
+      "
+      until clickhouse-client --host ch-s1r1 --port 9000 --query 'select 1' >/dev/null 2>&1; do
+        echo 'Waiting for ClickHouse...'; sleep 2;
+      done;
+      clickhouse-client --host ch-s1r1 --port 9000 --user clickhouse_user --password clickhouse_pass < /opt/airflow-dbt-clickhouse-nyc/init_db/init_nyc.sql;
+      "
+    restart: "no"
+
+
+networks:
+  cluster:
+    driver: bridge
+    name: cluster
